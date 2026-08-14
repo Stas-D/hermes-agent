@@ -131,6 +131,15 @@ class TelegramFallbackTransport(httpx.AsyncBaseTransport):
                 return response
             except Exception as exc:
                 last_error = exc
+                # A peer-initiated FIN can surface as ReadTimeout/ReadError
+                # after the socket has entered CLOSE_WAIT, not only as a
+                # connect error.  Do not retain that poisoned fallback pool:
+                # the next PTB retry would otherwise reuse the dead socket
+                # and wedge transport startup/reconnect.  Re-raise
+                # non-connect errors rather than retrying a possibly already
+                # processed Bot API request.
+                if ip is not None:
+                    await self._reset_fallback(ip)
                 if not _is_retryable_connect_error(exc):
                     raise
                 if ip is not None and ip == self._sticky_ip:
@@ -149,7 +158,6 @@ class TelegramFallbackTransport(httpx.AsyncBaseTransport):
                     )
                     continue
                 logger.warning("[Telegram] Fallback IP %s failed: %s", ip, exc)
-                await self._reset_fallback(ip)
                 continue
 
         if last_error is None:

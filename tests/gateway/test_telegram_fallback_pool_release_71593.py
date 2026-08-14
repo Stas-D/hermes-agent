@@ -53,6 +53,8 @@ class _CountingTransport(httpx.AsyncBaseTransport):
             raise httpx.ConnectTimeout("timed out")
         if action == "connect_error":
             raise httpx.ConnectError("connect error")
+        if isinstance(action, Exception):
+            raise action
         return httpx.Response(200, request=request, text="ok")
 
     async def aclose(self) -> None:
@@ -140,6 +142,32 @@ async def test_recovered_fallback_pool_is_retained_not_discarded(monkeypatch):
     assert "149.154.167.221" in transport._fallbacks
     # Exactly one pool (the failed one) was aclose()d.
     assert len(closed_log) == 1
+
+
+@pytest.mark.asyncio
+async def test_read_timeout_also_closes_fallback_pool_without_retry(monkeypatch):
+    """A fallback ReadTimeout must release its poisoned pool but not retry.
+
+    ReadTimeout can be the first visible symptom of a peer-closed
+    CLOSE_WAIT socket.  Reusing that pool wedges the next Bot API startup;
+    retrying the request here could duplicate a completed Bot API mutation.
+    """
+    closed_log: list = []
+    behavior = {
+        "api.telegram.org": "timeout",
+        "149.154.167.220": httpx.ReadTimeout("read timeout"),
+    }
+    monkeypatch.setattr(
+        tnet.httpx, "AsyncHTTPTransport", _factory(behavior, closed_log)
+    )
+
+    transport = tnet.TelegramFallbackTransport(["149.154.167.220"])
+    with pytest.raises(httpx.ReadTimeout):
+        await transport.handle_async_request(_telegram_request())
+
+    assert transport._fallbacks == {}
+    assert len(closed_log) == 1
+    assert closed_log[0].closed
 
 
 @pytest.mark.asyncio
