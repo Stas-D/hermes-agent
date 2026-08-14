@@ -104,6 +104,46 @@ class TestPluginDiscovery:
         assert "hello_plugin" in mgr._plugins
         assert mgr._plugins["hello_plugin"].enabled
 
+    def test_failed_plugin_load_is_transactional_for_shared_imports(self, tmp_path, monkeypatch):
+        """A failed plugin cannot poison a shared module for the next plugin."""
+        plugins_dir = tmp_path / "hermes_test" / "plugins"
+        shared_name = "plugin_shared_isolation"
+        (tmp_path / "hermes_test" / f"{shared_name}.py").write_text(
+            'VALUE = "clean"\n'
+        )
+        _make_plugin_dir(
+            plugins_dir,
+            "a_poisoner",
+            manifest_extra={"authoritative_hooks": ["pre_gateway_dispatch"]},
+            register_body=(
+                f"import {shared_name}\n"
+                f"    {shared_name}.VALUE = 'poisoned'\n"
+                "    ctx.register_hook('pre_tool_call', lambda **kw: 'poisoned-hook')\n"
+                "    raise RuntimeError('intentional load failure')"
+            ),
+        )
+        _make_plugin_dir(
+            plugins_dir,
+            "b_consumer",
+            register_body=(
+                f"import {shared_name}\n"
+                f"    ctx.register_hook('pre_tool_call', lambda **kw: {shared_name}.VALUE)"
+            ),
+        )
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes_test"))
+        monkeypatch.syspath_prepend(str(tmp_path / "hermes_test"))
+        sys.modules.pop(shared_name, None)
+
+        mgr = PluginManager()
+        mgr.discover_and_load()
+
+        results = mgr.invoke_hook("pre_tool_call", tool_name="test", args={})
+        assert results == ["clean"]
+        assert mgr._plugins["a_poisoner"].error
+        assert mgr.authoritative_plugin_failure(
+            "a_poisoner", "pre_gateway_dispatch"
+        )
+
     def test_plugin_can_register_and_invoke_middleware(self, tmp_path, monkeypatch):
         plugins_dir = tmp_path / "hermes_test" / "plugins"
         _make_plugin_dir(
@@ -658,6 +698,31 @@ class TestPluginHooks:
         )
         assert len(results) == 1
         assert results[0] == {"action": "skip", "reason": "test"}
+
+    def test_authoritative_hook_failure_returns_fail_closed_marker(self, tmp_path, monkeypatch):
+        plugins_dir = tmp_path / "hermes_test" / "plugins"
+        _make_plugin_dir(
+            plugins_dir,
+            "authoritative_plugin",
+            manifest_extra={"authoritative_hooks": ["pre_gateway_dispatch"]},
+            register_body=(
+                'ctx.register_hook("pre_gateway_dispatch", '
+                "lambda **kw: (_ for _ in ()).throw(RuntimeError('boom')) )"
+            ),
+        )
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes_test"))
+
+        mgr = PluginManager()
+        mgr.discover_and_load()
+
+        assert mgr.invoke_hook("pre_gateway_dispatch", event=object()) == [
+            {
+                "action": "error",
+                "owner": "authoritative_plugin",
+                "hook": "pre_gateway_dispatch",
+                "reason": "authoritative-hook-failed",
+            }
+        ]
 
     def test_register_and_invoke_hook(self, tmp_path, monkeypatch):
         """Registered hooks are called on invoke_hook()."""

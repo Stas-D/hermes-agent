@@ -152,6 +152,35 @@ async def test_hook_exception_does_not_break_dispatch(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_authoritative_clean_owner_error_blocks_generic_dispatch(monkeypatch):
+    """A Clean owner error returns unavailable instead of reaching the agent."""
+    _clear_auth_env(monkeypatch)
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", "*")
+
+    def _fake_hook(name, **kwargs):
+        if name == "pre_gateway_dispatch":
+            return [{
+                "action": "error",
+                "owner": "barber-v3-client",
+                "hook": "pre_gateway_dispatch",
+                "reason": "authoritative-hook-failed",
+            }]
+        return []
+
+    monkeypatch.setattr("hermes_cli.plugins.invoke_hook", _fake_hook)
+    runner, adapter = _make_runner(Platform.TELEGRAM)
+    runner._handle_message_with_agent = AsyncMock(return_value="agent-called")
+
+    await runner._handle_message(_make_event("Запиши 17 на 10", Platform.TELEGRAM))
+
+    runner._handle_message_with_agent.assert_not_awaited()
+    adapter.send.assert_awaited_once_with(
+        "15551234567@s.whatsapp.net",
+        "Временно не удалось обработать запись. Попробуйте ещё раз позже.",
+    )
+
+
+@pytest.mark.asyncio
 async def test_internal_events_bypass_hook(monkeypatch):
     """Internal events (event.internal=True) skip the plugin hook entirely."""
     _clear_auth_env(monkeypatch)

@@ -10977,6 +10977,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # Fire pre_gateway_dispatch plugin hook for user-originated messages.
         # Plugins receive the MessageEvent and may return a dict influencing flow:
         #   {"action": "skip",    "reason": ...}    -> drop (no reply, plugin handled)
+        #   {"action": "error",  "owner": ..., "hook": ...} -> fail closed
         #   {"action": "rewrite", "text":  ...}     -> replace event.text, continue
         #   {"action": "allow"}   /   None          -> normal dispatch
         # Hook runs BEFORE auth so plugins can handle unauthorized senders
@@ -10998,6 +10999,29 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 if not isinstance(_result, dict):
                     continue
                 _action = _result.get("action")
+                if (
+                    _action == "error"
+                    and _result.get("owner") == "barber-v3-client"
+                    and _result.get("hook") == "pre_gateway_dispatch"
+                ):
+                    logger.error(
+                        "authoritative Clean owner failed; refusing generic fallback: %s",
+                        _result.get("reason", "unknown"),
+                    )
+                    adapter = self._adapter_for_source(source)
+                    if adapter is not None and source.chat_id:
+                        try:
+                            await adapter.send(
+                                source.chat_id,
+                                "Временно не удалось обработать запись. "
+                                "Попробуйте ещё раз позже.",
+                            )
+                        except Exception:
+                            logger.warning(
+                                "Unable to send Clean owner unavailable response",
+                                exc_info=True,
+                            )
+                    return None
                 if _action == "skip":
                     logger.info(
                         "pre_gateway_dispatch skip: reason=%s platform=%s chat=%s",

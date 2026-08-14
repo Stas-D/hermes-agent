@@ -288,6 +288,7 @@ class PluginManifest:
     requires_env: List[Union[str, Dict[str, Any]]] = field(default_factory=list)
     provides_tools: List[str] = field(default_factory=list)
     provides_hooks: List[str] = field(default_factory=list)
+    authoritative_hooks: List[str] = field(default_factory=list)
     source: str = ""        # "user", "project", or "entrypoint"
     path: Optional[str] = None
     # Plugin kind — see plugins.py module docstring for semantics.
@@ -1188,6 +1189,17 @@ class PluginContext:
                 hook_name,
                 ", ".join(sorted(VALID_HOOKS)),
             )
+        # Preserve plugin ownership metadata so the host can fail closed when
+        # an authoritative callback raises. Callback semantics are unchanged.
+        try:
+            setattr(callback, "__hermes_plugin_name__", self.manifest.name)
+            setattr(
+                callback,
+                "__hermes_authoritative_hooks__",
+                frozenset(self.manifest.authoritative_hooks),
+            )
+        except Exception:
+            pass
         self._manager._hooks.setdefault(hook_name, []).append(callback)
         logger.debug("Plugin %s registered hook: %s", self.manifest.name, hook_name)
 
@@ -1290,6 +1302,7 @@ class PluginManager:
         # ``re.Pattern``, or a constraint dict); ``callback`` is an async
         # function with the slack_bolt signature ``(ack, body, action)``.
         self._slack_action_handlers: List[tuple] = []
+        self._failed_plugins: Dict[str, dict] = {}
 
     # -----------------------------------------------------------------------
     # Public
@@ -1319,6 +1332,7 @@ class PluginManager:
             self._plugin_skills.clear()
             self._aux_tasks.clear()
             self._slack_action_handlers.clear()
+            self._failed_plugins.clear()
             self._context_engine = None
         # Set the flag up front as a re-entrancy guard (a plugin's register()
         # can transitively trigger discovery again), but reset it if the sweep
@@ -1659,6 +1673,7 @@ class PluginManager:
                 requires_env=data.get("requires_env", []),
                 provides_tools=data.get("provides_tools", []),
                 provides_hooks=data.get("provides_hooks", []),
+                authoritative_hooks=data.get("authoritative_hooks", []),
                 source=source,
                 path=str(plugin_dir),
                 kind=kind,
@@ -1775,11 +1790,28 @@ class PluginManager:
         from tools.registry import registry as _registry
         _plugin_id = manifest.key or manifest.name
         _slug = _plugin_id.replace("/", "__").replace("-", "_")
-        _registry.register_plugin_override_policy(
-            f"{_NS_PARENT}.{_slug}",
-            PluginContext(manifest, self)._tool_override_allowed(""),
-        )
+        _policy_namespace = f"{_NS_PARENT}.{_slug}"
+        _modules_before = set(sys.modules)
+        _hooks_before = {name: list(callbacks) for name, callbacks in self._hooks.items()}
+        _middleware_before = {
+            name: list(callbacks) for name, callbacks in self._middleware.items()
+        }
+        _plugin_tool_names_before = set(self._plugin_tool_names)
+        _plugin_platform_names_before = set(self._plugin_platform_names)
+        _cli_commands_before = dict(self._cli_commands)
+        _plugin_commands_before = dict(self._plugin_commands)
+        _plugin_skills_before = dict(self._plugin_skills)
+        _aux_tasks_before = dict(self._aux_tasks)
+        _slack_handlers_before = list(self._slack_action_handlers)
+        _context_engine_before = self._context_engine
+        with _registry._lock:
+            _registry_tools_before = set(_registry._tools)
+            _registry_policy_before = dict(_registry._plugin_override_policy)
         try:
+            _registry.register_plugin_override_policy(
+                _policy_namespace,
+                PluginContext(manifest, self)._tool_override_allowed(""),
+            )
             if manifest.source in {"user", "project", "bundled"}:
                 module = self._load_directory_module(manifest)
             else:
@@ -1841,12 +1873,64 @@ class PluginManager:
                 )
 
         except Exception as exc:
+            # Plugin import/register is transactional. Remove only modules
+            # introduced by this attempt; pre-existing shared modules remain
+            # untouched.
+            for module_name in set(sys.modules) - _modules_before:
+                sys.modules.pop(module_name, None)
+            self._hooks.clear()
+            self._hooks.update({name: list(callbacks) for name, callbacks in _hooks_before.items()})
+            self._middleware.clear()
+            self._middleware.update(
+                {name: list(callbacks) for name, callbacks in _middleware_before.items()}
+            )
+            self._plugin_tool_names.clear()
+            self._plugin_tool_names.update(_plugin_tool_names_before)
+            self._plugin_platform_names.clear()
+            self._plugin_platform_names.update(_plugin_platform_names_before)
+            self._cli_commands.clear()
+            self._cli_commands.update(_cli_commands_before)
+            self._plugin_commands.clear()
+            self._plugin_commands.update(_plugin_commands_before)
+            self._plugin_skills.clear()
+            self._plugin_skills.update(_plugin_skills_before)
+            self._aux_tasks.clear()
+            self._aux_tasks.update(_aux_tasks_before)
+            self._slack_action_handlers[:] = _slack_handlers_before
+            self._context_engine = _context_engine_before
+            with _registry._lock:
+                _registry_tools_after = set(_registry._tools)
+            for tool_name in _registry_tools_after - _registry_tools_before:
+                try:
+                    _registry.deregister(tool_name)
+                except Exception:
+                    logger.warning(
+                        "Failed to roll back tool registration from plugin '%s': %s",
+                        manifest.name,
+                        tool_name,
+                    )
+            with _registry._lock:
+                _registry._plugin_override_policy.clear()
+                _registry._plugin_override_policy.update(_registry_policy_before)
             loaded.error = str(exc)
+            if manifest.authoritative_hooks:
+                self._failed_plugins[manifest.key or manifest.name] = {
+                    "error": str(exc),
+                    "hooks": frozenset(manifest.authoritative_hooks),
+                }
             logger.warning(
                 "Failed to load plugin '%s': %s",
                 manifest.name, exc, exc_info=_PLUGINS_DEBUG,
             )
+        else:
+            self._failed_plugins.pop(manifest.key or manifest.name, None)
         self._plugins[manifest.key or manifest.name] = loaded
+
+    def authoritative_plugin_failure(self, plugin_name: str, hook_name: str) -> bool:
+        """Return whether an authoritative plugin failed before registration."""
+
+        failure = self._failed_plugins.get(plugin_name)
+        return bool(failure and hook_name in failure.get("hooks", ()))
 
     def _load_directory_module(self, manifest: PluginManifest) -> types.ModuleType:
         """Import a directory-based plugin as ``hermes_plugins.<slug>``.
@@ -1943,6 +2027,18 @@ class PluginManager:
                     getattr(cb, "__name__", repr(cb)),
                     exc,
                 )
+                authoritative_hooks = getattr(
+                    cb, "__hermes_authoritative_hooks__", frozenset()
+                )
+                if hook_name in authoritative_hooks:
+                    results.append(
+                        {
+                            "action": "error",
+                            "owner": getattr(cb, "__hermes_plugin_name__", "unknown"),
+                            "hook": hook_name,
+                            "reason": "authoritative-hook-failed",
+                        }
+                    )
         return results
 
     def has_hook(self, hook_name: str) -> bool:
@@ -2093,6 +2189,11 @@ def has_middleware(kind: str) -> bool:
 def has_hook(hook_name: str) -> bool:
     """Return True when a hook has registered callbacks."""
     return get_plugin_manager().has_hook(hook_name)
+
+
+def authoritative_plugin_failure(plugin_name: str, hook_name: str) -> bool:
+    """Return whether an authoritative plugin failed before registration."""
+    return get_plugin_manager().authoritative_plugin_failure(plugin_name, hook_name)
 
 
 _thread_tool_whitelist = threading.local()
