@@ -656,6 +656,18 @@ class TestBuildCallKwargsMaxTokens:
         )
         assert kwargs["max_tokens"] == 4096
 
+    def test_keeps_max_tokens_for_alibaba_dashscope(self):
+        from agent.auxiliary_client import _build_call_kwargs
+
+        kwargs = _build_call_kwargs(
+            provider="alibaba",
+            model="qwen3.7-flash",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=128,
+            base_url="https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+        )
+        assert kwargs["max_tokens"] == 128
+
     # ── MoA task should honor max_tokens on ALL providers (#reference_max_tokens) ──
 
     @pytest.mark.parametrize(
