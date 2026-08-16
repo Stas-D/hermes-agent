@@ -644,6 +644,33 @@ class TestPluginLlmFacade:
         assert rf["type"] == "json_schema"
         assert rf["json_schema"]["schema"] == schema
 
+    def test_complete_structured_json_object_and_reasoning_config_are_scoped(self):
+        captured: dict = {}
+
+        def fake_caller(**kwargs):
+            captured.update(kwargs)
+            return "alibaba", "qwen3.7-flash", _fake_response('{"ok": true}')
+
+        llm = make_plugin_llm_for_test(
+            plugin_id="my-plugin",
+            policy=_TrustPolicy(plugin_id="my-plugin"),
+            sync_caller=fake_caller,
+        )
+        result = llm.complete_structured(
+            instructions="Extract JSON",
+            input=[PluginLlmTextInput(text="x")],
+            json_mode=True,
+            max_tokens=128,
+            reasoning_config={"enabled": False},
+        )
+
+        assert result.parsed == {"ok": True}
+        assert captured["extra_body"]["response_format"] == {"type": "json_object"}
+        assert captured["reasoning_config"] == {"enabled": False}
+        assert captured["max_tokens"] == 128
+        user_text = captured["messages"][-1]["content"][0]["text"]
+        assert "JSON schema:" not in user_text
+
     def test_complete_structured_with_image_passes_image_url_part(self):
         captured: dict = {}
 

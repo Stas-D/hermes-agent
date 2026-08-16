@@ -96,6 +96,30 @@ class TestKimiProfile:
         assert "reasoning_effort" not in tl
 
 
+class TestAlibabaProfile:
+    def test_no_reasoning_config_preserves_provider_default(self):
+        p = get_provider_profile("alibaba")
+        extra, top_level = p.build_api_kwargs_extras(reasoning_config=None)
+        assert extra == {}
+        assert top_level == {}
+
+    def test_reasoning_disabled_emits_dashscope_thinking_opt_out(self):
+        p = get_provider_profile("alibaba")
+        extra, top_level = p.build_api_kwargs_extras(
+            reasoning_config={"enabled": False}
+        )
+        assert extra == {"enable_thinking": False}
+        assert top_level == {}
+
+    def test_reasoning_enabled_is_explicit_only(self):
+        p = get_provider_profile("alibaba")
+        extra, top_level = p.build_api_kwargs_extras(
+            reasoning_config={"enabled": True}
+        )
+        assert extra == {"enable_thinking": True}
+        assert top_level == {}
+
+
 class TestOpenRouterProfile:
     def test_extra_body_with_prefs(self):
         p = get_provider_profile("openrouter")

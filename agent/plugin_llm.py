@@ -694,6 +694,7 @@ class PluginLlm:
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         timeout: Optional[float] = None,
+        reasoning_config: Optional[Dict[str, Any]] = None,
         agent_id: Optional[str] = None,
         profile: Optional[str] = None,
         purpose: Optional[str] = None,
@@ -743,6 +744,7 @@ class PluginLlm:
             max_tokens=max_tokens,
             timeout=timeout,
             extra_body=extra_body,
+            reasoning_config=reasoning_config,
         )
         text = _extract_text(response)
         usage = _extract_usage(response)
@@ -834,6 +836,7 @@ class PluginLlm:
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         timeout: Optional[float] = None,
+        reasoning_config: Optional[Dict[str, Any]] = None,
         agent_id: Optional[str] = None,
         profile: Optional[str] = None,
         purpose: Optional[str] = None,
@@ -870,6 +873,7 @@ class PluginLlm:
             max_tokens=max_tokens,
             timeout=timeout,
             extra_body=extra_body,
+            reasoning_config=reasoning_config,
         )
         text = _extract_text(response)
         usage = _extract_usage(response)
@@ -927,6 +931,7 @@ class PluginLlm:
         max_tokens: Optional[int],
         timeout: Optional[float],
         extra_body: Optional[Dict[str, Any]] = None,
+        reasoning_config: Optional[Dict[str, Any]] = None,
     ) -> tuple[str, str, Any]:
         """Invoke the host's ``call_llm``. Lazy-imports
         ``agent.auxiliary_client`` to avoid circular deps at plugin
@@ -941,6 +946,7 @@ class PluginLlm:
                 max_tokens=max_tokens,
                 timeout=timeout,
                 extra_body=extra_body,
+                reasoning_config=reasoning_config,
             )
         from agent.auxiliary_client import call_llm
         merged_extra = dict(extra_body or {})
@@ -955,6 +961,7 @@ class PluginLlm:
             max_tokens=max_tokens,
             timeout=timeout,
             extra_body=merged_extra or None,
+            reasoning_config=reasoning_config,
         )
         provider, model = _resolve_attribution(
             provider_override=provider_override,
@@ -974,6 +981,7 @@ class PluginLlm:
         max_tokens: Optional[int],
         timeout: Optional[float],
         extra_body: Optional[Dict[str, Any]] = None,
+        reasoning_config: Optional[Dict[str, Any]] = None,
     ) -> tuple[str, str, Any]:
         if self._async_caller is not None:
             return await self._async_caller(
@@ -985,6 +993,7 @@ class PluginLlm:
                 max_tokens=max_tokens,
                 timeout=timeout,
                 extra_body=extra_body,
+                reasoning_config=reasoning_config,
             )
         from agent.auxiliary_client import async_call_llm
         merged_extra = dict(extra_body or {})
@@ -999,6 +1008,7 @@ class PluginLlm:
             max_tokens=max_tokens,
             timeout=timeout,
             extra_body=merged_extra or None,
+            reasoning_config=reasoning_config,
         )
         provider, model = _resolve_attribution(
             provider_override=provider_override,
