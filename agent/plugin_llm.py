@@ -590,6 +590,66 @@ def _resolve_attribution(
     return provider, model
 
 
+def _configured_main_runtime() -> Dict[str, Any]:
+    """Return the host's generic configured main runtime snapshot.
+
+    Plugin calls can run outside the main-agent context.  The host config is
+    therefore captured at the adapter boundary so an explicit configured
+    provider/endpoint can be passed to the auxiliary client without teaching
+    product code any provider-specific details.
+    """
+    try:
+        from agent.auxiliary_client import (
+            _normalize_main_runtime,
+            _read_main_model,
+            _read_main_provider,
+        )
+
+        runtime = _normalize_main_runtime(None)
+        runtime.setdefault("provider", _read_main_provider())
+        runtime.setdefault("model", _read_main_model())
+    except Exception:  # pragma: no cover - host config is best effort
+        runtime = {}
+
+    try:
+        from hermes_cli.config import load_config
+
+        model_cfg = (load_config() or {}).get("model", {})
+        if isinstance(model_cfg, dict):
+            for field in ("base_url", "api_mode"):
+                value = model_cfg.get(field)
+                if isinstance(value, str) and value.strip():
+                    runtime.setdefault(field, value.strip())
+    except Exception:  # pragma: no cover - host config is best effort
+        pass
+    return runtime
+
+
+def _route_from_config(
+    *,
+    provider_override: Optional[str],
+    model_override: Optional[str],
+) -> tuple[Optional[str], Optional[str], Optional[str], Dict[str, Any]]:
+    """Resolve one plugin call without allowing configured semantics to enter auto."""
+    runtime = _configured_main_runtime()
+    configured_provider = str(runtime.get("provider") or "").strip()
+    configured_model = str(runtime.get("model") or "").strip()
+    explicit_config = bool(configured_provider and configured_provider.lower() != "auto")
+
+    if provider_override:
+        return provider_override, model_override, None, runtime
+    if explicit_config:
+        if not configured_model:
+            raise RuntimeError("Configured semantic provider has no configured model")
+        return (
+            configured_provider,
+            configured_model,
+            str(runtime.get("base_url") or "").strip() or None,
+            runtime,
+        )
+    return None, model_override, None, runtime
+
+
 # ---------------------------------------------------------------------------
 # PluginLlm facade
 # ---------------------------------------------------------------------------
@@ -952,10 +1012,17 @@ class PluginLlm:
         merged_extra = dict(extra_body or {})
         if profile_override:
             merged_extra.setdefault("metadata", {})["auth_profile"] = profile_override
+        route_provider, route_model, route_base_url, main_runtime = _route_from_config(
+            provider_override=provider_override,
+            model_override=model_override,
+        )
         response = call_llm(
             task=None,
-            provider=provider_override,
-            model=model_override,
+            provider=route_provider,
+            model=route_model,
+            base_url=route_base_url,
+            main_runtime=main_runtime or None,
+            api_mode=(main_runtime.get("api_mode") or None) if route_provider else None,
             messages=messages,
             temperature=temperature,
             max_tokens=max_tokens,
@@ -999,10 +1066,16 @@ class PluginLlm:
         merged_extra = dict(extra_body or {})
         if profile_override:
             merged_extra.setdefault("metadata", {})["auth_profile"] = profile_override
+        route_provider, route_model, route_base_url, main_runtime = _route_from_config(
+            provider_override=provider_override,
+            model_override=model_override,
+        )
         response = await async_call_llm(
             task=None,
-            provider=provider_override,
-            model=model_override,
+            provider=route_provider,
+            model=route_model,
+            base_url=route_base_url,
+            main_runtime=main_runtime or None,
             messages=messages,
             temperature=temperature,
             max_tokens=max_tokens,

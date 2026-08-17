@@ -454,6 +454,41 @@ class TestJsonParsing:
 
 
 class TestPluginLlmFacade:
+    def test_configured_provider_route_is_explicit_and_not_auto(self, monkeypatch):
+        captured: dict = {}
+
+        def fake_host_call(**kwargs):
+            captured.update(kwargs)
+            return _fake_response('{"ok": true}')
+
+        monkeypatch.setattr(
+            "agent.plugin_llm._configured_main_runtime",
+            lambda: {
+                "provider": "alibaba",
+                "model": "configured-model",
+                "base_url": "https://provider.example/v1",
+                "api_mode": "chat_completions",
+            },
+        )
+        monkeypatch.setattr("agent.auxiliary_client.call_llm", fake_host_call)
+
+        llm = make_plugin_llm_for_test(
+            plugin_id="my-plugin",
+            policy=_TrustPolicy(plugin_id="my-plugin"),
+        )
+        result = llm.complete_structured(
+            instructions="Extract JSON",
+            input=[PluginLlmTextInput(text="x")],
+            json_mode=True,
+        )
+
+        assert result.parsed == {"ok": True}
+        assert captured["provider"] == "alibaba"
+        assert captured["model"] == "configured-model"
+        assert captured["base_url"] == "https://provider.example/v1"
+        assert captured["main_runtime"]["provider"] == "alibaba"
+        assert captured["main_runtime"]["model"] == "configured-model"
+
     def test_complete_uses_active_model_by_default(self):
         captured: dict = {}
 
