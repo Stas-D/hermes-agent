@@ -3777,6 +3777,17 @@ class TelegramAdapter(BasePlatformAdapter):
                 self._handle_text_message
             ))
             self._app.add_handler(TelegramMessageHandler(
+                filters.CONTACT,
+                self._handle_barber_phone_contact
+            ))
+            self._app.add_handler(TelegramMessageHandler(
+                filters.COMMAND
+                & filters.Regex(
+                    r"^/phone(?:@[A-Za-z0-9_]+)?(?:\s|$)"
+                ),
+                self._handle_barber_phone_command
+            ))
+            self._app.add_handler(TelegramMessageHandler(
                 filters.COMMAND,
                 self._handle_command
             ))
@@ -3907,6 +3918,17 @@ class TelegramAdapter(BasePlatformAdapter):
                         self._app.add_handler(TelegramMessageHandler(
                             filters.TEXT & ~filters.COMMAND,
                             self._handle_text_message
+                        ))
+                        self._app.add_handler(TelegramMessageHandler(
+                            filters.CONTACT,
+                            self._handle_barber_phone_contact
+                        ))
+                        self._app.add_handler(TelegramMessageHandler(
+                            filters.COMMAND
+                            & filters.Regex(
+                                r"^/phone(?:@[A-Za-z0-9_]+)?(?:\s|$)"
+                            ),
+                            self._handle_barber_phone_command
                         ))
                         self._app.add_handler(TelegramMessageHandler(
                             filters.COMMAND,
@@ -8863,6 +8885,443 @@ class TelegramAdapter(BasePlatformAdapter):
             prior_task.cancel()
 
         self._pending_photo_batch_tasks[batch_key] = asyncio.create_task(self._flush_photo_batch(batch_key))
+
+
+    @staticmethod
+    def _barber_normalize_phone(value):
+        """Normalize a client phone number."""
+        import re
+
+        raw = str(value or "").strip()
+
+        if not raw:
+            return None
+
+        if raw.startswith("00"):
+            raw = "+" + raw[2:]
+
+        if "+" in raw and not raw.startswith("+"):
+            return None
+
+        digits = re.sub(r"\D", "", raw)
+
+        # Украинский локальный формат:
+        # 0671234567 -> +380671234567
+        if len(digits) == 10 and digits.startswith("0"):
+            digits = "38" + digits
+
+        if not 8 <= len(digits) <= 15:
+            return None
+
+        return "+" + digits
+
+
+    @staticmethod
+    def _barber_phone_profile_path(user_id):
+        from pathlib import Path
+
+        return (
+            Path.home()
+            / ".hermes"
+            / "barber-production"
+            / "users"
+            / f"{user_id}.json"
+        )
+
+
+    @classmethod
+    def _barber_load_phone_profile(cls, user_id):
+        import json
+
+        path = cls._barber_phone_profile_path(user_id)
+
+        try:
+            data = json.loads(
+                path.read_text(encoding="utf-8")
+            )
+
+            return data if isinstance(data, dict) else {}
+
+        except Exception:
+            return {}
+
+
+    @classmethod
+    def _barber_save_phone_profile(
+        cls,
+        message,
+        phone,
+    ):
+        import json
+        import os
+        import time
+
+        user = getattr(message, "from_user", None)
+
+        if user is None:
+            raise ValueError(
+                "Не удалось определить пользователя Telegram"
+            )
+
+        user_id = str(user.id)
+        path = cls._barber_phone_profile_path(user_id)
+
+        path.parent.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        data = cls._barber_load_phone_profile(user_id)
+
+        first_name = str(
+            getattr(user, "first_name", "") or ""
+        ).strip()
+
+        last_name = str(
+            getattr(user, "last_name", "") or ""
+        ).strip()
+
+        display_name = " ".join(
+            part
+            for part in (first_name, last_name)
+            if part
+        ).strip()
+
+        username = str(
+            getattr(user, "username", "") or ""
+        ).strip().lstrip("@")
+
+        data["telegram_user_id"] = user_id
+
+        if display_name:
+            data["display_name"] = display_name[:80]
+
+        if username:
+            data["username"] = username[:64]
+        else:
+            data.setdefault("username", "")
+
+        if phone:
+            data["phone"] = phone
+        else:
+            data.pop("phone", None)
+
+        data["updated_at"] = int(time.time())
+
+        tmp = path.with_name(
+            f".{path.name}.{os.getpid()}.tmp"
+        )
+
+        tmp.write_text(
+            json.dumps(
+                data,
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+
+        try:
+            import sqlite3
+            from datetime import datetime, timezone
+
+            platform_root = Path.home() / ".hermes" / "barber-platform"
+            platform_db = platform_root / "data" / "platform.db"
+            platform_config = platform_root / "config" / "organization.json"
+
+            if platform_db.exists() and platform_config.exists():
+                config = json.loads(
+                    platform_config.read_text(encoding="utf-8")
+                )
+
+                organization_id = str(config["organization_id"])
+                now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+                client_id = f"{organization_id}:client:telegram:{user_id}"
+
+                connection = sqlite3.connect(platform_db, timeout=15)
+
+                try:
+                    connection.execute("PRAGMA foreign_keys = ON")
+                    connection.execute("PRAGMA busy_timeout = 5000")
+
+                    connection.execute(
+                        """
+                        INSERT INTO clients (
+                            id,
+                            organization_id,
+                            telegram_user_id,
+                            display_name,
+                            username,
+                            phone,
+                            language,
+                            status,
+                            created_at,
+                            updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, NULL, 'active', ?, ?)
+
+                        ON CONFLICT(organization_id, telegram_user_id)
+                        DO UPDATE SET
+                            display_name = CASE
+                                WHEN excluded.display_name IS NOT NULL
+                                    AND excluded.display_name != ''
+                                THEN excluded.display_name
+                                ELSE clients.display_name
+                            END,
+
+                            username = CASE
+                                WHEN excluded.username IS NOT NULL
+                                    AND excluded.username != ''
+                                THEN excluded.username
+                                ELSE clients.username
+                            END,
+
+                            phone = excluded.phone,
+                            status = 'active',
+                            updated_at = excluded.updated_at
+                        """,
+                        (
+                            client_id,
+                            organization_id,
+                            user_id,
+                            data.get("display_name") or None,
+                            data.get("username") or None,
+                            data.get("phone") or None,
+                            now,
+                            now,
+                        ),
+                    )
+
+                    connection.commit()
+                finally:
+                    connection.close()
+        except Exception:
+            logger.exception(
+                "Unable to sync /phone profile into Hermes platform"
+            )
+
+        return data
+
+
+    async def _handle_barber_phone_command(
+        self,
+        update,
+        context,
+    ):
+        del context
+
+        from telegram import (
+            KeyboardButton,
+            ReplyKeyboardMarkup,
+            ReplyKeyboardRemove,
+        )
+
+        message = (
+            getattr(update, "effective_message", None)
+            or getattr(update, "message", None)
+        )
+
+        if message is None:
+            return
+
+        if not self._is_user_authorized_from_message(
+            message
+        ):
+            return
+
+        if not self._should_process_message(message):
+            return
+
+        user = getattr(message, "from_user", None)
+
+        if user is None:
+            return
+
+        text = str(
+            getattr(message, "text", "") or ""
+        ).strip()
+
+        parts = text.split(maxsplit=1)
+
+        argument = (
+            parts[1].strip()
+            if len(parts) > 1
+            else ""
+        )
+
+        if not argument:
+            profile = self._barber_load_phone_profile(
+                str(user.id)
+            )
+
+            saved_phone = str(
+                profile.get("phone", "") or ""
+            ).strip()
+
+            if saved_phone:
+                heading = (
+                    f"📱 Ваш сохранённый номер: "
+                    f"{saved_phone}\n\n"
+                    "Нажмите кнопку ниже, чтобы "
+                    "заменить его, либо используйте "
+                    "/phone delete."
+                )
+            else:
+                heading = (
+                    "📱 Номер телефона ещё не сохранён.\n\n"
+                    "Нажмите «Поделиться номером» "
+                    "либо отправьте:\n"
+                    "/phone +380XXXXXXXXX"
+                )
+
+            keyboard = ReplyKeyboardMarkup(
+                [
+                    [
+                        KeyboardButton(
+                            "📱 Поделиться номером",
+                            request_contact=True,
+                        )
+                    ]
+                ],
+                resize_keyboard=True,
+                one_time_keyboard=True,
+            )
+
+            await message.reply_text(
+                heading,
+                reply_markup=keyboard,
+            )
+
+            return
+
+        if argument.lower() in {
+            "delete",
+            "remove",
+            "удалить",
+        }:
+            self._barber_save_phone_profile(
+                message,
+                None,
+            )
+
+            await message.reply_text(
+                "Номер телефона удалён.",
+                reply_markup=ReplyKeyboardRemove(),
+            )
+
+            return
+
+        phone = self._barber_normalize_phone(
+            argument
+        )
+
+        if not phone:
+            await message.reply_text(
+                "Не удалось распознать номер.\n\n"
+                "Пример: /phone +380671234567"
+            )
+
+            return
+
+        self._barber_save_phone_profile(
+            message,
+            phone,
+        )
+
+        await message.reply_text(
+            f"✅ Номер сохранён: {phone}",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+
+
+    async def _handle_barber_phone_contact(
+        self,
+        update,
+        context,
+    ):
+        del context
+
+        from telegram import ReplyKeyboardRemove
+
+        message = (
+            getattr(update, "effective_message", None)
+            or getattr(update, "message", None)
+        )
+
+        if message is None:
+            return
+
+        if not self._is_user_authorized_from_message(
+            message
+        ):
+            return
+
+        if not self._should_process_message(message):
+            return
+
+        sender = getattr(
+            message,
+            "from_user",
+            None,
+        )
+
+        contact = getattr(
+            message,
+            "contact",
+            None,
+        )
+
+        if sender is None or contact is None:
+            return
+
+        # Разрешаем сохранять только свой контакт,
+        # полученный через Telegram-кнопку.
+        contact_user_id = getattr(
+            contact,
+            "user_id",
+            None,
+        )
+
+        if (
+            contact_user_id is None
+            or str(contact_user_id) != str(sender.id)
+        ):
+            await message.reply_text(
+                "Пришлите именно свой номер через кнопку "
+                "«📱 Поделиться номером».\n\n"
+                "Также можно использовать:\n"
+                "/phone +380XXXXXXXXX"
+            )
+
+            return
+
+        phone = self._barber_normalize_phone(
+            getattr(
+                contact,
+                "phone_number",
+                "",
+            )
+        )
+
+        if not phone:
+            await message.reply_text(
+                "Не удалось распознать номер телефона."
+            )
+
+            return
+
+        self._barber_save_phone_profile(
+            message,
+            phone,
+        )
+
+        await message.reply_text(
+            f"✅ Номер сохранён: {phone}",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+
 
     async def _handle_media_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Handle incoming media messages, downloading images to local cache."""
